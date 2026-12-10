@@ -8,11 +8,13 @@
 #   … | sh -s -- --force               # replace a file at that path that is not an aya binary
 #   AYA_DIST_URL=http://host:8000 …    # a directory serving the assets of a build that is not
 #                                      # released yet (its layout: <url>/releases/...)
+#   AYA_CLI_SKIP_CHECKSUM=1 …          # install a release without SHA256SUMS (v0.1.83 and older)
 #
-# Picks the release asset for this machine (`aya-<platform>-<arch>`), puts it
-# at <dir>/aya and checks that it runs. <dir> is /usr/local/bin when that is
-# writable, else ~/.local/bin. In Git Bash (or MSYS2 / Cygwin) on Windows it
-# runs the Windows setup headless instead: %LOCALAPPDATA%\Programs\Aya, or <dir>.
+# Picks the release asset for this machine (`aya-<platform>-<arch>`), checks it
+# against the release's SHA256SUMS, puts it at <dir>/aya and checks that it
+# runs. <dir> is /usr/local/bin when that is writable, else ~/.local/bin. In
+# Git Bash (or MSYS2 / Cygwin) on Windows it runs the Windows setup headless
+# instead (verified the same way): %LOCALAPPDATA%\Programs\Aya, or <dir>.
 # Re-running installs the latest release over the old one; `aya upgrade` does
 # the same from then on.
 #
@@ -33,7 +35,7 @@ while [ $# -gt 0 ]; do
     --dir) DIR="${2:-}"; shift ;;
     --dir=*) DIR="${1#--dir=}" ;;
     --force) FORCE=1 ;;
-    -h|--help) sed -n '2,17p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,19p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "install.sh: unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -51,6 +53,45 @@ download() {
   else
     fail "neither curl nor wget is installed"
   fi
+}
+
+# sha256 <file>: its hex SHA-256, with whichever tool this machine has.
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | cut -d' ' -f1
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 -r "$1" | cut -d' ' -f1
+  else
+    return 1
+  fi
+}
+
+# verify <file> <asset>: refuse <file> unless the release's SHA256SUMS lists its hash for <asset>.
+verify() {
+  SUMS="$1.sums"
+  SUMS_URL="$(release_url SHA256SUMS)"
+  FETCHED=0
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 3 -o "$SUMS" "$SUMS_URL" 2>/dev/null && FETCHED=1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$SUMS" "$SUMS_URL" && FETCHED=1
+  fi
+  if [ "$FETCHED" -eq 0 ]; then
+    rm -f "$SUMS"
+    if [ "${AYA_CLI_SKIP_CHECKSUM:-}" = "1" ]; then
+      echo "install.sh: WARNING: installing $2 UNVERIFIED — $SUMS_URL could not be downloaded and AYA_CLI_SKIP_CHECKSUM=1 is set" >&2
+      return 0
+    fi
+    fail "could not download $SUMS_URL, so $2 cannot be verified and was not installed.
+A release before checksums were published has none: set AYA_CLI_SKIP_CHECKSUM=1 to install it unverified."
+  fi
+  EXPECTED="$(awk -v f="$2" '$2 == f || $2 == "*" f { print $1; exit }' "$SUMS" | tr 'A-F' 'a-f')"
+  rm -f "$SUMS"
+  [ -n "$EXPECTED" ] || fail "$SUMS_URL lists no checksum for $2, so it was not installed"
+  ACTUAL="$(sha256 "$1")" || fail "found no sha256sum, shasum or openssl to verify the download with"
+  [ "$ACTUAL" = "$EXPECTED" ] || fail "$2 does not match its checksum (expected $EXPECTED, got $ACTUAL), so it was not installed"
 }
 
 # release_url <asset>: the asset of the pinned release, or of the latest one.
@@ -77,6 +118,7 @@ install_windows() {
   trap 'rm -rf "$WORK"' EXIT INT TERM
   SETUP="$WORK/aya-setup-win32-x64.exe"
   download "$(release_url aya-setup-win32-x64.exe)" "$SETUP"
+  verify "$SETUP" aya-setup-win32-x64.exe
   chmod 755 "$SETUP"
   set -- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
   if [ -n "$DIR" ]; then
@@ -154,8 +196,9 @@ fi
 
 # --- download ----------------------------------------------------------------
 TMP="$DIR/.aya.download.$$"
-trap 'rm -f "$TMP"' EXIT INT TERM
+trap 'rm -f "$TMP" "$TMP.sums"' EXIT INT TERM
 download "$URL" "$TMP"
+verify "$TMP" "aya-$TARGET"
 chmod 755 "$TMP"
 
 # --- check it runs, then move it into place ----------------------------------
